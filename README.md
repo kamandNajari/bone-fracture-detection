@@ -363,6 +363,5 @@ Returns `{"status": "ok"}`.
 
 ## Author
 
-**Kamand Najari** · [GitHub @KamandNajari](https://github.com/KamandNajari)
-
-Thanks for following 🤍✨️
+**Kamand Najari** · [GitHub @KamandNajari](https://github.com/KamandNajari) · [LinkedIn](https://www.linkedin.com/in/kamandnajari)
+Thank you for stopping by👾🤍✨️
