@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bone Fracture Detection</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 760px; margin: 0 auto; padding: 16px; color: #1f2937; }
+  h1 { font-size: 1.5rem; margin-bottom: 4px; }
+  .warn { background: #fef3c7; border: 1px solid #f59e0b; padding: 10px 12px; border-radius: 8px; font-size: 0.9rem; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 16px; }
+  .col { flex: 1; min-width: 260px; text-align: center; }
+  canvas { max-width: 100%; border-radius: 8px; background: #111; }
+  #result { font-size: 1.15rem; margin: 16px 0 4px; font-weight: 600; }
+  #status { color: #6b7280; font-size: 0.9rem; }
+  input { margin-top: 12px; }
+</style>
+</head>
+<body>
+<h1>Bone Fracture Detection</h1>
+<p class="warn">Educational demo only. Not a medical device and not a substitute for a radiologist. Your image is processed in your browser and is never uploaded.</p>
+<input type="file" id="file" accept="image/*">
+<div id="status">Loading model...</div>
+<div id="result"></div>
+<div class="row">
+  <div class="col"><div>Input</div><canvas id="inCanvas" width="384" height="384"></canvas></div>
+  <div class="col"><div>Grad-CAM</div><canvas id="camCanvas" width="384" height="384"></canvas></div>
+</div>
+<script src="ort.wasm.min.js"></script>
+<script>
+const SIZE = 384;
+let session = null;
+let head = null;
+const statusEl = document.getElementById('status');
+const resultEl = document.getElementById('result');
+
+ort.env.wasm.wasmPaths = new URL('./', window.location.href).href;
+ort.env.wasm.numThreads = 1;
+
+async function init() {
+  try {
+    const h = await fetch('head.json');
+    head = await h.json();
+    head.w1 = Float32Array.from(head.w1);
+    head.b1 = Float32Array.from(head.b1);
+    head.w2 = Float32Array.from(head.w2);
+    session = await ort.InferenceSession.create('fracture_cam.onnx', { executionProviders: ['wasm'] });
+    statusEl.textContent = 'Model ready. Choose an X-ray image.';
+  } catch (e) {
+    statusEl.textContent = 'Failed to load model: ' + e;
+  }
+}
+
+function camFromFeat(feat, H, W, C, W1, B1, W2, U) {
+  const pooled = new Float32Array(C);
+  for (let i = 0; i < H * W; i++) for (let c = 0; c < C; c++) pooled[c] += feat[i * C + c];
+  for (let c = 0; c < C; c++) pooled[c] /= H * W;
+  const mask = new Float32Array(U);
+  for (let u = 0; u < U; u++) {
+    let s = B1[u];
+    for (let c = 0; c < C; c++) s += pooled[c] * W1[c * U + u];
+    mask[u] = s > 0 ? W2[u] : 0;
+  }
+  const alpha = new Float32Array(C);
+  for (let c = 0; c < C; c++) {
+    let s = 0;
+    for (let u = 0; u < U; u++) s += W1[c * U + u] * mask[u];
+    alpha[c] = s;
+  }
+  const cam = new Float32Array(H * W);
+  let mx = 0;
+  for (let i = 0; i < H * W; i++) {
+    let s = 0;
+    for (let c = 0; c < C; c++) s += feat[i * C + c] * alpha[c];
+    cam[i] = s > 0 ? s : 0;
+    if (cam[i] > mx) mx = cam[i];
+  }
+  for (let i = 0; i < cam.length; i++) cam[i] /= mx + 1e-8;
+  return cam;
+}
+
+function bilinear(cam, H, W, size) {
+  const out = new Float32Array(size * size);
+  for (let y = 0; y < size; y++) {
+    const fy = Math.min(Math.max((y + 0.5) * H / size - 0.5, 0), H - 1);
+    const y0 = Math.floor(fy), y1 = Math.min(y0 + 1, H - 1), ty = fy - y0;
+    for (let x = 0; x < size; x++) {
+      const fx = Math.min(Math.max((x + 0.5) * W / size - 0.5, 0), W - 1);
+      const x0 = Math.floor(fx), x1 = Math.min(x0 + 1, W - 1), tx = fx - x0;
+      const top = cam[y0 * W + x0] * (1 - tx) + cam[y0 * W + x1] * tx;
+      const bot = cam[y1 * W + x0] * (1 - tx) + cam[y1 * W + x1] * tx;
+      out[y * size + x] = top * (1 - ty) + bot * ty;
+    }
+  }
+  return out;
+}
+
+function jet(v) {
+  const r = Math.min(Math.max(1.5 - Math.abs(4 * v - 3), 0), 1);
+  const g = Math.min(Math.max(1.5 - Math.abs(4 * v - 2), 0), 1);
+  const b = Math.min(Math.max(1.5 - Math.abs(4 * v - 1), 0), 1);
+  return [r * 255, g * 255, b * 255];
+}
+
+function loadImage(file) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Could not read the image'));
+    img.src = URL.createObjectURL(file);
+  });
+}
+
+async function analyze(file) {
+  if (!session) { statusEl.textContent = 'Model is not ready yet.'; return; }
+  statusEl.textContent = 'Analyzing...';
+  resultEl.textContent = '';
+  try {
+    const img = await loadImage(file);
+    const inCanvas = document.getElementById('inCanvas');
+    const ctx = inCanvas.getContext('2d', { willReadFrequently: true });
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, SIZE, SIZE);
+    const scale = SIZE / Math.max(img.width, img.height);
+    const w = Math.round(img.width * scale), h = Math.round(img.height * scale);
+    const ox = Math.floor((SIZE - w) / 2), oy = Math.floor((SIZE - h) / 2);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, ox, oy, w, h);
+
+    const px = ctx.getImageData(0, 0, SIZE, SIZE).data;
+    const gray = new Float32Array(SIZE * SIZE);
+    const data = new Float32Array(SIZE * SIZE * 3);
+    for (let i = 0; i < SIZE * SIZE; i++) {
+      const g = 0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2];
+      gray[i] = g;
+      data[i * 3] = g; data[i * 3 + 1] = g; data[i * 3 + 2] = g;
+    }
+    for (let i = 0; i < SIZE * SIZE; i++) {
+      px[i * 4] = gray[i]; px[i * 4 + 1] = gray[i]; px[i * 4 + 2] = gray[i];
+    }
+    const grayImage = new ImageData(new Uint8ClampedArray(px), SIZE, SIZE);
+    ctx.putImageData(grayImage, 0, 0);
+
+    const input = new ort.Tensor('float32', data, [1, SIZE, SIZE, 3]);
+    const outputs = await session.run({ [session.inputNames[0]]: input });
+
+    let prob = null, feat = null;
+    for (const name of session.outputNames) {
+      const t = outputs[name];
+      if (t.dims.length === 2) prob = t.data[0];
+      if (t.dims.length === 4) feat = t;
+    }
+    const H = feat.dims[1], W = feat.dims[2], C = feat.dims[3];
+    const cam = camFromFeat(feat.data, H, W, C, head.w1, head.b1, head.w2, head.units);
+    const big = bilinear(cam, H, W, SIZE);
+
+    const camCanvas = document.getElementById('camCanvas');
+    const cctx = camCanvas.getContext('2d');
+    const out = cctx.createImageData(SIZE, SIZE);
+    for (let i = 0; i < SIZE * SIZE; i++) {
+      const col = jet(big[i]);
+      out.data[i * 4] = 0.55 * gray[i] + 0.45 * col[0];
+      out.data[i * 4 + 1] = 0.55 * gray[i] + 0.45 * col[1];
+      out.data[i * 4 + 2] = 0.55 * gray[i] + 0.45 * col[2];
+      out.data[i * 4 + 3] = 255;
+    }
+    cctx.putImageData(out, 0, 0);
+
+    const suspected = prob >= head.threshold;
+    resultEl.textContent = (suspected ? 'Fracture suspected' : 'No fracture detected') +
+      ' (score ' + prob.toFixed(2) + ', threshold ' + head.threshold.toFixed(2) + ')';
+    statusEl.textContent = 'Done.';
+  } catch (e) {
+    statusEl.textContent = 'Error: ' + e;
+  }
+}
+
+document.getElementById('file').addEventListener('change', (ev) => {
+  if (ev.target.files.length) analyze(ev.target.files[0]);
+});
+init();
+</script>
+</body>
+</html>
